@@ -83,6 +83,7 @@ def send_voip_push(
 	*,
 	settings: Any | None = None,
 	client: Any | None = None,
+	expires_at: int | None = None,
 ) -> list[str]:
 	"""Send [payload] to each VoIP [token]; return tokens APNs reported as dead.
 
@@ -96,12 +97,15 @@ def send_voip_push(
 	import httpx
 
 	host = APNS_SANDBOX_HOST if settings.apns_use_sandbox else APNS_PRODUCTION_HOST
+	expiration = int(time.time()) + VOIP_PUSH_TTL_SECONDS
+	if expires_at is not None:
+		expiration = min(expiration, expires_at)
 	headers = {
 		"authorization": f"bearer {_auth_token(settings)}",
 		"apns-topic": voip_topic(settings),
 		"apns-push-type": "voip",
 		"apns-priority": "10",
-		"apns-expiration": str(int(time.time()) + VOIP_PUSH_TTL_SECONDS),
+		"apns-expiration": str(expiration),
 	}
 	body = json.dumps(payload)
 	dead: list[str] = []
@@ -109,6 +113,8 @@ def send_voip_push(
 	client = client or httpx.Client(http2=True, timeout=10)
 	try:
 		for token in tokens:
+			if expiration <= time.time():
+				break
 			try:
 				response = client.post(f"{host}/3/device/{token}", headers=headers, content=body)
 			except Exception:

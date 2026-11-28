@@ -1,6 +1,11 @@
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
+
+from firebase_admin import exceptions
+from firebase_admin import messaging as firebase_messaging
+from frappe.utils import add_to_date, now_datetime
 
 from agora_integration.services import push
 
@@ -13,14 +18,21 @@ def _session(state: str = "Ringing") -> SimpleNamespace:
 		mode="video",
 		state=state,
 		project="sync_dating",
+		deadline=add_to_date(now_datetime(), seconds=60),
 	)
+
+
+def _registration(token: str) -> SimpleNamespace:
+	return SimpleNamespace(name=f"DEV-{token}", fcm_token=token, push_last_seen_at=now_datetime())
 
 
 class RingPushDeliveryTests(TestCase):
 	def test_deliver_builds_data_only_android_and_ios_category(self) -> None:
 		messaging = Mock()
 		with patch.object(push.frappe.db, "get_value", return_value="Member"):
-			push._deliver(messaging, "firebase-app", _session(), ["tok1", "tok2"])
+			push._deliver(
+				messaging, "firebase-app", _session(), [_registration("tok1"), _registration("tok2")]
+			)
 
 		kwargs = messaging.MulticastMessage.call_args.kwargs
 		self.assertEqual(kwargs["tokens"], ["tok1", "tok2"])
@@ -31,6 +43,7 @@ class RingPushDeliveryTests(TestCase):
 		# Android is data-only (no notification block) with high priority.
 		self.assertNotIn("notification", kwargs)
 		self.assertEqual(messaging.AndroidConfig.call_args.kwargs["priority"], "high")
+		self.assertLessEqual(messaging.AndroidConfig.call_args.kwargs["ttl"], timedelta(seconds=60))
 		self.assertEqual(messaging.Aps.call_args.kwargs["category"], "agora_call")
 		messaging.send_each_for_multicast.assert_called_once()
 		self.assertEqual(messaging.send_each_for_multicast.call_args.kwargs["app"], "firebase-app")
@@ -38,29 +51,34 @@ class RingPushDeliveryTests(TestCase):
 	def test_deliver_uses_the_ended_event_for_dismissals(self) -> None:
 		messaging = Mock()
 		with patch.object(push.frappe.db, "get_value", return_value="Member"):
-			push._deliver(messaging, "firebase-app", _session("Ended"), ["tok1"], event="call_ended")
+			push._deliver(
+				messaging, "firebase-app", _session("Ended"), [_registration("tok1")], event="call_ended"
+			)
 		self.assertEqual(messaging.MulticastMessage.call_args.kwargs["data"]["type"], "call_ended")
+		self.assertIsNone(messaging.Aps.call_args.kwargs["alert"])
 
 	def test_deliver_disables_unregistered_tokens(self) -> None:
-		class UnregisteredError(Exception):
-			code = "NOT_FOUND"
-
-		messaging = Mock()
+		messaging = Mock(UnregisteredError=firebase_messaging.UnregisteredError)
 		messaging.send_each_for_multicast.return_value = SimpleNamespace(
-			responses=[SimpleNamespace(success=False, exception=UnregisteredError())]
+			responses=[
+				SimpleNamespace(success=False, exception=firebase_messaging.UnregisteredError("expired")),
+				SimpleNamespace(success=False, exception=exceptions.InvalidArgumentError("invalid message")),
+			]
 		)
-		rows = [SimpleNamespace(name="DEV-1")]
+		dead = _registration("tok1")
 		with (
 			patch.object(push.frappe.db, "get_value", return_value="Member"),
-			patch.object(push.frappe, "get_all", return_value=rows) as get_all,
 			patch.object(push.frappe.db, "set_value") as set_value,
 			patch.object(push.frappe, "log_error") as log_error,
 		):
-			push._deliver(messaging, "firebase-app", _session(), ["tok1"])
+			push._deliver(messaging, "firebase-app", _session(), [dead, _registration("tok2")])
 
-		get_all.assert_called_once()
 		set_value.assert_called_once_with(
-			push.REGISTRATION_DOCTYPE, "DEV-1", "push_enabled", 0, update_modified=False
+			push.REGISTRATION_DOCTYPE,
+			vars(dead),
+			"push_enabled",
+			0,
+			update_modified=False,
 		)
 		log_error.assert_called_once()
 
@@ -126,6 +144,22 @@ class RingPushSendTests(TestCase):
 			push.send_ring_push("CALL-1")
 		deliver.assert_not_called()
 
+	def test_delayed_job_does_not_ring_a_closed_invitation(self) -> None:
+		expired = _session()
+		expired.deadline = add_to_date(now_datetime(), seconds=-1)
+		for session in (expired, _session("Cancelled")):
+			with (
+				self.subTest(state=session.state),
+				patch.object(push.frappe, "get_single", return_value=self._settings()),
+				patch.object(push.frappe, "cache", Mock(**{"get_value.return_value": None})),
+				patch.object(push, "_load_session", return_value=session),
+				patch.object(push, "_recipient_registrations") as registrations,
+				patch.object(push, "_recipient_voip") as voip,
+			):
+				push.send_ring_push("CALL-1")
+			registrations.assert_not_called()
+			voip.assert_not_called()
+
 	def test_send_skips_without_tokens(self) -> None:
 		cache = Mock(**{"get_value.return_value": None})
 		with (
@@ -134,9 +168,9 @@ class RingPushSendTests(TestCase):
 			patch.object(
 				push.frappe.db,
 				"get_value",
-				return_value=SimpleNamespace(recipient="r@x", project="sync_dating"),
+				return_value=_session(),
 			),
-			patch.object(push, "_recipient_tokens", return_value=[]),
+			patch.object(push, "_recipient_registrations", return_value=[]),
 			patch.object(push, "_recipient_voip", return_value=[]),
 			patch.object(push, "_deliver") as deliver,
 		):
@@ -153,12 +187,13 @@ class RingPushSendTests(TestCase):
 			mode="audio",
 			state="Ringing",
 			project="sync_dating",
+			deadline=add_to_date(now_datetime(), seconds=60),
 		)
 		with (
 			patch.object(push.frappe, "get_single", return_value=self._settings()),
 			patch.object(push.frappe, "cache", new=cache),
 			patch.object(push.frappe.db, "get_value", return_value=session),
-			patch.object(push, "_recipient_tokens", return_value=["android-token"]),
+			patch.object(push, "_recipient_registrations", return_value=[_registration("android-token")]),
 			patch.object(push, "_recipient_voip", return_value=voip_rows),
 			patch.object(push, "_deliver_voip") as deliver_voip,
 			patch.object(push, "_deliver") as deliver,
@@ -186,7 +221,7 @@ class RingPushSendTests(TestCase):
 			patch.object(push.frappe, "get_single", return_value=self._settings()),
 			patch.object(push.frappe, "cache", new=cache),
 			patch.object(push.frappe.db, "get_value", return_value=session),
-			patch.object(push, "_recipient_tokens", return_value=[]),
+			patch.object(push, "_recipient_registrations", return_value=[]),
 			patch.object(push, "_recipient_voip", return_value=voip_rows),
 			patch.object(push, "_deliver_voip") as deliver_voip,
 		):

@@ -15,7 +15,8 @@ from agora_integration.services.context import normalize_metadata
 from agora_integration.services.notifications import notify
 from agora_integration.services.tokens import get_settings, issue_token
 
-ACTIVE = ("Ringing", "Connecting", "Active")
+INVITATION_STATES = ("Ringing", "Connecting")
+ACTIVE = (*INVITATION_STATES, "Active")
 Policy = Callable[[Any, str], None]
 
 
@@ -39,13 +40,14 @@ def serialize(call: Any, display: dict[str, str] | None = None) -> dict[str, Any
 			"User", filters={"name": ["in", [call.caller, call.recipient]]}, fields=["name", "first_name"]
 		)
 		display = {row.name: row.first_name for row in names}
-	end = call.ended_at or now_datetime()
+	now = now_datetime()
+	end = call.ended_at or now
 	visible_state = call.state
-	invitation = call.state in ("Ringing", "Connecting")
+	invitation = call.state in INVITATION_STATES
 	expires_in = 0
 	if invitation and call.deadline:
-		expires_in = max(0, int(time_diff_in_seconds(call.deadline, now_datetime())))
-	if invitation and get_datetime(call.deadline) <= now_datetime():
+		expires_in = max(0, int(time_diff_in_seconds(call.deadline, now)))
+	if invitation and call.deadline and get_datetime(call.deadline) <= now:
 		# Do not offer stale invitations while waiting for the scheduled persisted expiry.
 		visible_state = "Timed Out" if call.state == "Ringing" else "Failed"
 	return {
@@ -95,7 +97,7 @@ def _expiration(call: Any) -> tuple[str, str] | None:
 	if call.state not in ACTIVE:
 		return None
 	now = now_datetime()
-	if call.state in ("Ringing", "Connecting") and get_datetime(call.deadline) <= now:
+	if call.state in INVITATION_STATES and call.deadline and get_datetime(call.deadline) <= now:
 		return (
 			("Timed Out", "Invitation expired")
 			if call.state == "Ringing"
@@ -126,7 +128,7 @@ def expire(call: Any) -> bool:
 	return True
 
 
-def _load(call_id: str, project: str, lock: bool = True) -> Any:
+def _load(call_id: str, project: str, lock: bool = True, *, expire_on_load: bool = True) -> Any:
 	user = _user()
 	call = frappe.get_doc("Agora Call Session", call_id)
 	if call.project != project or user not in (call.caller, call.recipient):
@@ -135,7 +137,8 @@ def _load(call_id: str, project: str, lock: bool = True) -> Any:
 		for participant in sorted((call.caller, call.recipient)):
 			frappe.db.get_value("User", participant, "enabled", for_update=True)
 		call = frappe.get_doc("Agora Call Session", call_id, for_update=True)
-		expire(call)
+		if expire_on_load:
+			expire(call)
 	return call
 
 
@@ -233,8 +236,13 @@ def get_call(call_id: str, project: str) -> dict[str, Any]:
 	its coin reservation held) indefinitely.
 	"""
 	call = _load(call_id, project, lock=False)
-	if call.state in ACTIVE and _expiration(call) is not None:
-		call = _load(call_id, project)
+	if call.state in INVITATION_STATES and _expiration(call) is not None:
+		call = _load(call_id, project, expire_on_load=False)
+		if call.state in INVITATION_STATES and expire(call):
+			request = getattr(frappe.local, "request", None)
+			if request and request.method == "GET":
+				# Frappe rolls back GET requests unless the handler opts in.
+				frappe.flags.commit = True
 	return serialize(call)
 
 

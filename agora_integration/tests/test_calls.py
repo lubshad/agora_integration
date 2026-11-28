@@ -16,6 +16,33 @@ from agora_integration.services import calls
 from agora_integration.services.tokens import build_rtc_token
 
 
+class PollTransactionTests(unittest.TestCase):
+	def test_get_request_commits_only_an_expired_invitation(self) -> None:
+		from frappe.app import sync_database
+
+		for state in ("Ringing", "Active"):
+			with self.subTest(state=state):
+				call = SimpleNamespace(state=state, deadline=add_to_date(now_datetime(), seconds=-1))
+				db = Mock()
+				flags = frappe._dict()
+				local = SimpleNamespace(request=SimpleNamespace(method="GET"), flags=flags, db=db)
+				with (
+					patch.object(frappe, "local", local),
+					patch.object(frappe, "flags", flags),
+					patch.object(calls, "_load", return_value=call),
+					patch.object(calls, "expire", return_value=True) as expire,
+					patch.object(calls, "serialize", return_value={}),
+				):
+					calls.get_call("CALL-1", "test_calls")
+					sync_database()
+				if state == "Ringing":
+					expire.assert_called_once_with(call)
+					db.commit.assert_called_once_with(chain=True)
+				else:
+					expire.assert_not_called()
+					db.rollback.assert_called_once_with(chain=True)
+
+
 class TokenTests(unittest.TestCase):
 	def test_access_token2_signature_and_binding(self) -> None:
 		app_id, certificate = "a" * 32, "b" * 32
@@ -267,9 +294,7 @@ class CallLifecycleTests(unittest.TestCase):
 		result = calls.get_call(call["id"], "test_calls")
 		self.assertEqual(result["state"], "Timed Out")
 		self.assertEqual(result["expires_in"], 0)
-		self.assertEqual(
-			frappe.db.get_value("Agora Call Session", call["id"], "state"), "Timed Out"
-		)
+		self.assertEqual(frappe.db.get_value("Agora Call Session", call["id"], "state"), "Timed Out")
 		self.assertIsNone(calls.get_active_call("test_calls"))
 
 	def test_invitation_serializes_remaining_seconds(self) -> None:
