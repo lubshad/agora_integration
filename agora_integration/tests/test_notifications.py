@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agora_integration.services import notifications
 
@@ -31,13 +31,24 @@ class NotifyPushGateTests(TestCase):
 	def test_ringing_call_always_pushes(self) -> None:
 		publish, ring, _ = self._notify()
 		ring.assert_called_once()
-		self.assertEqual(publish.call_count, 2)
+		self.assertEqual(publish.call_count, 3)
+		self._assert_directory_hint(publish)
 
 	def test_non_ringing_call_never_rings(self) -> None:
-		_, ring, _ = self._notify(state="Active")
+		publish, ring, _ = self._notify(state="Active")
 		ring.assert_not_called()
+		self.assertEqual(publish.call_count, 2)
 
 	def test_terminal_state_dismisses_the_ring(self) -> None:
-		_, ring, dismiss = self._notify("Ended")
+		publish, ring, dismiss = self._notify("Ended")
 		dismiss.assert_called_once()
 		ring.assert_not_called()
+		self._assert_directory_hint(publish)
+
+	def _assert_directory_hint(self, publish: Mock) -> None:
+		publish.assert_any_call(
+			"list_update",
+			{"doctype": "Agora Call Session", "name": "*"},
+			room="website",
+			after_commit=True,
+		)

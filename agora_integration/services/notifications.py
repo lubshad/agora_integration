@@ -19,6 +19,15 @@ def notify(call: Any) -> None:
 	}
 	for user in (call.caller, call.recipient):
 		frappe.publish_realtime("agora_call_updated", payload, user=user, after_commit=True)
+	if call.state == "Ringing" or call.state in DISMISS_STATES:
+		# The directory only needs an invalidation when a reservation starts or
+		# ends. Never publish the private call ID, participants, or media mode.
+		frappe.publish_realtime(
+			"list_update",
+			{"doctype": "Agora Call Session", "name": "*"},
+			room="website",
+			after_commit=True,
+		)
 	# The data push mirrors the realtime event. Presence is only advisory: a
 	# killed app or a dead socket can leave the last report as Foreground, and
 	# suppressing the push then loses the call entirely. Foreground clients
